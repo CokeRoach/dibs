@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 RAW = "https://raw.githubusercontent.com"
@@ -41,33 +41,68 @@ EXIT = {GO: 0, ASK: 1, STOP: 2}
 
 # Someone saying they will do the work. Questions count ("can I take this?"): the asker is
 # waiting on an answer, and a second person starting meanwhile is exactly the collision.
+_I_WOULD = r"""\b(?:i'?d|i\s+would|i'?ll|i\s+will|i\s+can(?!'?t|not)|i\s+could|i\s+want|i\s+wish|i\s+plan|
+    (?:i'?m|i\s+am)\s+(?:(?!not\b)\w+\s+)?(?:going|happy|glad|willing|ready|keen|planning|hoping|interested)|
+    let\s+me|(?:can|could|may|should|shall)\s+i|(?:mind|ok|okay)\s+if\s+i)\b"""
+# Between "I" and the work, any words but those that leave it to someone else or put it off, as in
+# "I'd love to see someone fix this", "can I ask who is working on this?" and "I'll wait until you fix it".
+_GAP = r"""(?:(?!\b(?:see|some(?:one|body)|any(?:one|body)|you|they|we|who|how|if|whether|once|until|before|after|
+    when|not|know|ask|hear|wait\w*|let|have|bet|suggest|recommend|prefer|rather|think|confirm|trouble|unable)\b)
+    [^.?!\n]){0,80}?"""
+_THIS = r"""(?:(?:this|it|that|these|the\s+(?:issue|bug|feature|task|change|problem|ticket)|issue\s+\#?\d+|\#\d+)\b
+    (?!\s+(?:by|with|using|into|further|approach|opportunity|project|locally|in\s+my|for\s+my|as\s+(?:an\s+)?example)\b)
+  | (?:item|part|task|step|phase)\s+\d)"""
+_WORK = rf"""(?:work(?:ing)?\s+(?:up)?on\s+(?!my\b|our\b|your\b|an?other\b|something\s+else\b)
+  | (?:tak(?:e|ing)(?:\s+(?:on|up|over))?|pick(?:ing)?(?:\s+up)?|tackl(?:e|ing)|grab(?:bing)?|handl(?:e|ing)|
+       implement(?:ing)?|address(?:ing)?|(?:re)?solv(?:e|ing)|fix(?:ing)?|contribut(?:e|ing)\s+(?:to|on|in|for)|deal(?:ing)?\s+with|
+       take\s+care\s+of|claim(?:ing)?(?!\s+that\b))\s+{_THIS}
+  | claim(?:ing)?\s+(?:\d|the\b) | start(?:ing)?\s+on\s | contribut(?:e|ing)\s+an?\s | (?:take|have)\s+a\s+(?:stab|crack|shot|go|knock)\s+at\b
+  | (?<=to\s)take\s+the\s+(?!opportunity|time|chance|lead\b|liberty))"""
+_PR = r"""(?:(?:submit(?:ting)?|open(?:ing)?|send(?:ing)?|rais(?:e|ing)|creat(?:e|ing)|mak(?:e|ing)|fil(?:e|ing)|
+    prepar(?:e|ing)|push(?:ing)?|put(?:ting)?\s+(?:up|together|in)|writ(?:e|ing)|contribut(?:e|ing))\s+(?:an?|the|my)\s+
+    (?:[\w-]+\s+){0,3}?(?:prs?|pull\s+requests?|patch|fix)\b(?!\s+(?:body|description|title)))"""
+_START = r"(?:^[ \t]{0,9}|[.!?:;,–—]\s{1,9}|\s-\s)"
 CLAIM = re.compile(
-    r"""
-    \b(?:i'?d|i\s+would|i'?ll|i\s+will|i'?m\s+going\s+to|i\s+am\s+going\s+to|i\s+want\s+to|
-        i\s+wish\s+to|let\s+me|can\s+i|could\s+i|may\s+i|i'?m\s+happy\s+to|i'?m\s+interested\s+in)\b
-        [^.?!\n]{0,40}?
-        \b(?:work(?:ing)?\s+on|take|tackl(?:e|ing)|fix(?:ing)?|handl(?:e|ing)|implement(?:ing)?|address(?:ing)?|
-           grab(?:bing)?|contribut(?:e|ing)|submit(?:ting)?|open(?:ing)?|send(?:ing)?|rais(?:e|ing)|pick(?:ing)?\s+up)
-        \s+(?:on\s+)?(?:this|it|that|the\s+(?:issue|fix|bug|feature|task|change)|a\s+(?:pr|pull\s+request|fix|patch))\b
-  | \b(?:i'?m|i\s+am)\s+(?:already\s+|currently\s+)?working\s+on\s+(?:this|it|a\s+fix)\b
-  | \bpick(?:ing)?\s+(?:this|it)\s+up\b
-  | \bassign\s+(?:it\s+|this\s+)?(?:to\s+)?me\b
-  | (?:^|\s)/assign\b
-  | \b(?:i'?m|i\s+am)\s+on\s+it\b
+    rf"""
+    # I'd like to work on this; can I take it? I'm happy to open a PR
+    {_I_WOULD} {_GAP} \b(?:{_WORK}|{_PR})
+    # The same without "I": Happy to take this. Will open a PR
+  | (?:{_START}|\band\s+) (?:(?:happy|glad|willing|would\s+(?:like|love))\s+to|will(?:\s+be)?(?:\s+\w+ly)?)\s+(?:{_WORK}|{_PR}|implement\b)
+    # Claiming this; I'm already working on it
+  | (?:{_START}(?:also\s+)?|\b(?:i'?m|i\s+am)\s+(?:(?:also|already|currently|now|still|actively|just)\s+){{0,2}})
+    (?:working\s+(?:up)?on|taking|claiming|tackling|grabbing|picking(?:\s+up)?|starting(?:\s+work)?\s+on)
+    \s+(?:{_THIS}|a\s+(?:fix|pr|patch)\b)(?!\s+(?:is|would|will|needs|requires|means|seems)\b)
+  | {_START}(?:claiming\s+(?!that\b|to\b)|picked\s+(?:(?:this|it)\s+)?up\b|taking\s+(?:an?|the|one|\d+)\s+(?:[\w-]+\s+){{0,3}}?(?:batch|files?|part|portion|half|slice)\b)
+  | \b(?:i'?m|i\s+am)\s+(?:\w+\s+)?(?:fixing\s+{_THIS}|working\s+on\s+(?:adding|fixing|implementing|improving|updating|removing)\b)
+  | \b(?:i'?d|i\s+would|i\s+want|can\s+i|could\s+i|may\s+i)\b {_GAP} \bgive\s+(?:this|it)(?:\s+\w+)?\s+a\s+(?:try|shot|go)\b
+    # I've started on this; I have a fix ready; PR coming
+  | \bi(?:'ve|\s+have)?\s+(?:already\s+|just\s+)?started\s+(?:work(?:ing)?\s+)?on\s+(?:{_THIS}|a\s+(?:fix|pr|patch)\b)
+  | \bi(?:'ve|\s+have)\s+(?:(?:got|already)\s+)?(?:prepared\s+a\s+(?:fix|patch|pr)\b
+      |a\s+(?:\w+\s+){{0,2}}?(?:fix|patch|pr|pull\s+request|branch)\s+(?:ready|locally|almost|in\s+progress|coming)\b)
+  | \bprs?\s+(?:is\s+)?(?:incoming|coming|shortly|on\s+the\s+way|to\s+follow)\b
+    # Please assign this issue to me; can I be assigned?
+  | \bassign(?:ed)?\b[^.?!\n]{{0,40}}?\bto\s+me\b | \bassign\s+(?:it\s+|this\s+)?me\b
+  | \bi(?:'ve|'ll|\s+have|\s+will)?\s+(?:just\s+)?assign(?:ed)?\s+myself\b
+  | \b(?:can|could|may)\s+i\b[^.?!\n]{{0,20}}?\b(?:be|get)\b[^.?!\n]{{0,20}}?\bassigned\b
+  | \bhas\s+applied\s+to\s+work\s+on\s+this\b
+    # Commands that some projects' bots understand, and short answers
+  | ^[ \t]{{0,9}}/(?:assign|take|claim|attempt)\b(?!\s+@) | ^[ \t]{{0,9}}@rustbot\s+claim\b | \A\W*(?:take|claim|dibs)\W*\Z
+  | (?:{_START}|\b(?:i'?m|i\s+am)\s+)on\s+it\b | \b(?:call(?:ing)?\s+dibs|dibs\s+on)\b
     """,
-    re.IGNORECASE | re.VERBOSE,
+    re.IGNORECASE | re.VERBOSE | re.MULTILINE,
 )
 # The same person later letting it go.
 RELEASE = re.compile(
     r"""
-    \bunassign\s+me\b
-  | \b(?:can'?t|cannot|won'?t|will\s+not|no\s+longer|not\s+able\s+to)\b[^.\n]{0,30}\b(?:work\s+on|continue|finish|take|do)\b
+    \bunassign\s+me\b | ^[ \t]{0,9}/(?:unassign|unclaim|release)\b | \breleas(?:e|ing)\s+(?:this|my)\s+claim\b
+  | \bleav(?:e|ing)\s+(?:this|it)\s+(?:to|for)\s+(?:some(?:one|body)|others?|another)\b
+  | \b(?:can'?t|cannot|won'?t|will\s+not|no\s+longer|(?:not\s+|un)able\s+to)\b[^.\n]{0,30}\b(?:work\s+on|continue|finish|take|do)\b
   | \bfeel\s+free\s+to\s+(?:take|pick|work)
   | \bdropping\s+(?:this|it)\b
   | \b(?:i'?m|i\s+am)\s+not\s+working\s+on\s+(?:this|it)
   | \bsomeone\s+else\s+can\s+(?:take|pick)
     """,
-    re.IGNORECASE | re.VERBOSE,
+    re.IGNORECASE | re.VERBOSE | re.MULTILINE,
 )
 # Closing keywords GitHub itself understands, and plain references.
 CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*(?:([\w.-]+/[\w.-]+))?#(\d+)", re.I)
@@ -217,9 +252,12 @@ def readable(text: str | None) -> str:
 
 
 def strip_noise(text: str | None) -> str:
-    """``readable`` text without code, so names in code (``.claude/``, ``fix_it()``) never match a phrase."""
+    """``readable`` text without code, so names in code (``.claude/``, ``fix_it()``) never match a phrase.
+
+    Curly apostrophes become straight ones, so "I’d" typed on a phone reads like "I'd".
+    """
     text = re.sub(r"```.*?```", "", readable(text), flags=re.S)
-    return re.sub(r"`[^`\n]*`", "", text)
+    return re.sub(r"`[^`\n]*`", "", text).replace("’", "'")
 
 
 def snippet(text: str, width: int = 140) -> str:
