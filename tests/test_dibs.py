@@ -333,6 +333,32 @@ def test_comment_is_marked_and_pings_nobody():
     assert "@" not in body
 
 
+def test_quoted_words_ping_nobody_and_link_nothing():
+    gh = pr_gh(comments=[comment("bob", "@maintainer, `x` from #99: I'd like to work on this", "2026-11-23T00:00:00Z")],
+               timeline=[xref(15, "alice", "2026-11-22T00:00:00Z", title="Bump @types/node for `x` (#98)")])
+    body = dibs.render_comment(signals(gh, pr()), 20)
+    assert "@types/node for 'x' (#98)" in body and "@maintainer, 'x' from #99" in body
+    outside_code = "".join(body.split("`")[::2])
+    assert "@" not in outside_code and "#9" not in outside_code
+
+
+def test_a_long_list_is_cut_short():
+    gh = pr_gh(timeline=[xref(n, f"dev{n}", "2026-11-22T00:00:00Z") for n in range(5, 15)])
+    body = dibs.render_comment(signals(gh, pr()), 20)
+    assert body.count("**Earlier pull request:**") == 4 and "and 7 more" in body
+
+
+def test_one_person_claims_once():
+    twice = [comment("bob", "I'd like to work on this", "2026-11-22T00:00:00Z"),
+             comment("bob", "I'm still working on this", "2026-11-23T00:00:00Z")]
+    _, reasons, _ = verdict(facts_for(comments=twice))
+    assert len(reasons) == 1 and "still working" in reasons[0]
+    # Said again after the pull request came in: the earlier claim still counts.
+    later = [*twice, comment("bob", "I'm working on this", "2026-11-25T00:00:00Z")]
+    found = signals(pr_gh(comments=later), pr())
+    assert [s.kind for s in found] == ["claimed"] and "still working" in found[0].text
+
+
 # ----------------------------------------------------------------------- the Action end to end
 
 def run_action(monkeypatch, tmp_path, gh, the_pr, *args, existing=()):
@@ -352,7 +378,8 @@ def pinned_clock(monkeypatch):
     monkeypatch.setenv("DIBS_NOW", NOW)
     # Tests may run inside GitHub Actions: never read its inputs or write to its output files.
     for name in ("INPUT_FAIL_ON", "INPUT_REQUIRE_DISCLOSURE", "INPUT_COMMENT", "INPUT_LABELS", "INPUT_BURST_THRESHOLD",
-                 "GITHUB_EVENT_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+                 "INPUT_HOURS", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_REPOSITORY", "GITHUB_OUTPUT",
+                 "GITHUB_STEP_SUMMARY"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -421,15 +448,102 @@ def test_read_only_token_warns_instead_of_failing(monkeypatch, tmp_path, capsys)
     code, out = run_action(monkeypatch, tmp_path, gh, pr())
     printed = capsys.readouterr().out
     assert code == 0 and "signals=duplicate" in out
-    assert "::warning" in printed and "pull_request_target" in printed and "Earlier pull request" in printed
+    assert "::warning" in printed and "on a schedule" in printed and "Earlier pull request" in printed
 
 
 def test_event_without_a_pull_request_is_explained(monkeypatch, tmp_path, capsys):
     event = tmp_path / "event.json"
     event.write_text(json.dumps({"issue": {}, "repository": {"full_name": REPO}}), encoding="utf-8")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "issues")
     assert dibs.main(["pr"]) == 3
-    assert "pull_request_target" in capsys.readouterr().err
+    assert "on a schedule" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------------- the Action on a schedule
+
+def updated(hours_ago, **kw):
+    at = dibs.parse_time(NOW) - dt.timedelta(hours=hours_ago)
+    return dict(pr(**kw), updated_at=f"{at:%Y-%m-%dT%H:%M:%SZ}")
+
+
+def run_schedule(monkeypatch, tmp_path, gh, prs, *args, existing=(), event="schedule"):
+    path, out = tmp_path / "event.json", tmp_path / "out.txt"
+    path.write_text(json.dumps({"schedule": "7,37 * * * *"}), encoding="utf-8")
+    for name, value in (("GITHUB_EVENT_PATH", path), ("GITHUB_EVENT_NAME", event), ("GITHUB_REPOSITORY", REPO),
+                        ("GITHUB_OUTPUT", out)):
+        monkeypatch.setenv(name, str(value))
+    gh.data[f"/repos/{REPO}/pulls"] = list(prs)
+    gh.data.update({f"/repos/{REPO}/issues/{p['number']}/comments": list(existing) for p in prs})
+    monkeypatch.setattr(dibs, "GitHub", lambda token=None: gh)
+    code = dibs.main(["pr", *args])
+    return code, out.read_text(encoding="utf-8"), [u.split("/issues/")[1] for m, u, _ in gh.sent]
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_schedule_checks_the_open_prs_updated_lately(monkeypatch, tmp_path, event):
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    prs = [updated(0.5, number=22, association="MEMBER"), updated(1, number=20), updated(4, number=21)]
+    code, out, sent = run_schedule(monkeypatch, tmp_path, gh, prs, event=event)
+    assert code == 0 and out == "signals=duplicate\n"
+    assert sent == ["20/comments", "20/labels"]  # not the member's, nor the one updated four hours ago
+    assert "checked 2 open pull request(s) updated in the last 3 hours" in summary.read_text(encoding="utf-8")
+
+
+def test_hours_sets_how_far_back_a_schedule_looks(monkeypatch, tmp_path):
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    _, _, sent = run_schedule(monkeypatch, tmp_path, gh, [updated(1, number=20), updated(4, number=21)],
+                              "--hours", "6", "--no-labels")
+    assert sent == ["21/comments", "20/comments"]
+
+
+def test_schedule_with_nothing_new_writes_nothing(monkeypatch, tmp_path):
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    said = dibs.render_comment(signals(gh, pr()), 20).replace("\n", "\r\n")
+    mine = {"id": 77, "body": said, "user": user("github-actions[bot]", "Bot")}
+    # The comment already says it, and a maintainer took the label off: leave both alone.
+    code, out, sent = run_schedule(monkeypatch, tmp_path, gh, [updated(1)], existing=[mine])
+    assert code == 0 and out == "signals=duplicate\n" and sent == []
+
+
+def test_schedule_retires_a_comment_once(monkeypatch, tmp_path):
+    mine = {"id": 77, "body": dibs.MARKER + "\nold", "user": user("github-actions[bot]", "Bot")}
+    _, _, sent = run_schedule(monkeypatch, tmp_path, gh := pr_gh(), [updated(1)], existing=[mine])
+    assert sent == ["comments/77"]
+    mine["body"] = gh.sent[0][2]["body"]
+    _, _, sent = run_schedule(monkeypatch, tmp_path, pr_gh(), [updated(1)], existing=[mine])
+    assert sent == []
+
+
+def test_one_pr_that_fails_does_not_stop_a_schedule(monkeypatch, tmp_path, capsys):
+    check = dibs.pr_signals
+
+    def flaky(gh, repo, the_pr, *rest):
+        if the_pr["number"] == 21:
+            raise dibs.GitHubError("GitHub API 502")
+        return check(gh, repo, the_pr, *rest)
+
+    monkeypatch.setattr(dibs, "pr_signals", flaky)
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    code, _, sent = run_schedule(monkeypatch, tmp_path, gh, [updated(1, number=20), updated(2, number=21)])
+    assert code == 0 and sent == ["20/comments", "20/labels"]
+    assert "could not check #21" in capsys.readouterr().out
+
+
+def test_fail_on_never_fails_a_schedule(monkeypatch, tmp_path):
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    assert run_schedule(monkeypatch, tmp_path, gh, [updated(1)], "--fail-on", "duplicate")[0] == 0
+
+
+def test_repo_alone_checks_recent_prs_by_hand(monkeypatch, capsys):
+    gh = pr_gh(timeline=[xref(15, "alice", "2026-11-22T00:00:00Z")])
+    gh.data[f"/repos/{REPO}/pulls"] = [updated(1)]
+    monkeypatch.setattr(dibs, "GitHub", lambda token=None: gh)
+    assert dibs.main(["pr", "--repo", REPO, "--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    assert gh.sent == [] and "Earlier pull request" in printed and "checked 1 open" in printed
 
 
 def test_dry_run_posts_nothing(monkeypatch, tmp_path, capsys):

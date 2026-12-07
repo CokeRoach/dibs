@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 RAW = "https://raw.githubusercontent.com"
@@ -265,6 +265,11 @@ def snippet(text: str, width: int = 140) -> str:
     return flat if len(flat) <= width else flat[:width - 1].rstrip() + "…"
 
 
+def quote(text: str) -> str:
+    """Someone's words as inline code, where GitHub notifies nobody they name and links no number they mention."""
+    return "`" + snippet(text).replace("`", "'") + "`"
+
+
 @dataclass
 class Claim:
     login: str
@@ -317,6 +322,12 @@ def find_claims(comments: list[dict]) -> list[Claim]:
         if m:
             claims.append(Claim(login, c["created_at"], snippet(readable(c.get("body"))), c.get("html_url", "")))
     return claims
+
+
+def standing_claims(claims: list[Claim], before: dt.datetime | None = None) -> list[Claim]:
+    """Each person's latest claim that they have not let go, made by ``before`` if given."""
+    return list({c.login: c for c in claims
+                 if not c.released and (before is None or parse_time(c.at) <= before)}.values())
 
 
 def linked_prs(timeline: list[dict], repo: str) -> list[LinkedPR]:
@@ -441,8 +452,8 @@ def check_verdict(facts: IssueFacts, me: str | None, claim_days: float, at: dt.d
             stop.append(f"assigned to {login}")
     open_pr_authors = {p.login for p in facts.prs if p.state == "open" and p.repo.lower() == facts.repo.lower()}
     ended = finished_claimants(facts, facts.repo)
-    for claim in facts.claims:
-        if not others(claim.login) or claim.released or claim.login in ended:
+    for claim in standing_claims(facts.claims):
+        if not others(claim.login) or claim.login in ended:
             continue
         age = days_between(parse_time(claim.at), at)
         if age <= claim_days or claim.login in open_pr_authors:
@@ -500,22 +511,22 @@ def pr_signals(gh: GitHub, repo: str, pr: dict, claim_days: float, burst_thresho
                 continue
             if other.state == "merged":
                 signals.append(Signal("already-fixed", f"#{number} was already addressed by #{other.number} "
-                                      f"(`{other.login}`, merged): {other.title}"))
+                                      f"(`{other.login}`, merged): {quote(other.title)}"))
             elif other.state == "open" and other.login != author and parse_time(other.created_at) < created:
                 signals.append(Signal("duplicate", f"#{other.number} by `{other.login}` also refers to #{number} and was "
-                                      f"opened {_ago(parse_time(other.created_at), created)} earlier: {other.title}"))
+                                      f"opened {_ago(parse_time(other.created_at), created)} earlier: {quote(other.title)}"))
         for login in facts.assignees:
             if login != author:
                 signals.append(Signal("assigned", f"#{number} is assigned to `{login}`."))
         open_pr_authors = {p.login for p in facts.prs if p.state == "open"}
         ended = finished_claimants(facts, repo)
-        for claim in facts.claims:
+        for claim in standing_claims(facts.claims, before=created):
             claimed = parse_time(claim.at)
-            if claim.login == author or claim.released or claimed > created or claim.login in ended:
+            if claim.login == author or claim.login in ended:
                 continue
             if days_between(claimed, created) <= claim_days or claim.login in open_pr_authors:
                 signals.append(Signal("claimed", f"`{claim.login}` said they would take #{number} "
-                                      f"{_ago(claimed, created)} before this PR: \"{claim.text}\""))
+                                      f"{_ago(claimed, created)} before this PR: {quote(claim.text)}"))
     if burst_threshold > 0:
         # The day before this PR, not before now, so a later run on the same PR finds the same count.
         window = f"{created - dt.timedelta(hours=24):%Y-%m-%dT%H:%M:%SZ}..{created:%Y-%m-%dT%H:%M:%SZ}"
@@ -572,8 +583,11 @@ def render_comment(signals: list[Signal], pr_number: int) -> str:
     lines = [MARKER, "Thanks for the pull request. Before review, here is some overlap a maintainer will want to know about:", ""]
     titles = {"duplicate": "Earlier pull request", "claimed": "Claimed issue", "assigned": "Assigned issue",
               "already-fixed": "Already fixed", "burst": "Pull requests in many repositories", "disclosure": "AI-use disclosure"}
-    for s in signals:
-        lines.append(f"- **{titles.get(s.kind, s.kind)}:** {s.text}")
+    for kind in dict.fromkeys(s.kind for s in signals):
+        found = [s.text for s in signals if s.kind == kind]
+        if len(found) > 4:
+            found[3:] = [f"and {len(found) - 3} more"]
+        lines += [f"- **{titles.get(kind, kind)}:** {text}" for text in found]
     lines += ["", "If this PR takes a different approach, say how in the description. If it overlaps, consider "
               "reviewing or testing the earlier work instead.", "",
               "<sub>Checked by [dibs](https://github.com/CokeRoach/dibs) from the issue and pull request history. "
@@ -630,68 +644,104 @@ def cmd_check(args) -> int:
     return EXIT[verdict]
 
 
+def recent_prs(gh: GitHub, repo: str, hours: float) -> list[dict]:
+    """Open pull requests updated in the last ``hours`` (at most 100), the longest waiting first."""
+    since = now() - dt.timedelta(hours=hours)
+    newest = gh.paged(f"/repos/{repo}/pulls", {"state": "open", "sort": "updated", "direction": "desc"}, limit=100)
+    return [pr for pr in reversed(newest) if parse_time(pr["updated_at"]) >= since]
+
+
 def cmd_pr(args) -> int:
-    """Used by the GitHub Action (event from GITHUB_EVENT_PATH) or by hand with --repo and --number."""
+    """One pull request (--repo and --number, or the GitHub Action's event), or the open ones updated in the
+    last --hours (--repo alone, or the Action on a schedule)."""
     gh = GitHub(args.token or find_token())
-    if args.repo and args.number:
-        repo, pr = args.repo, gh.get(f"/repos/{args.repo}/pulls/{args.number}")
-    else:
+    repo, prs = args.repo, None
+    if repo and args.number:
+        prs = [gh.get(f"/repos/{repo}/pulls/{args.number}")]
+    elif not repo:
         if not os.environ.get("GITHUB_EVENT_PATH"):
             raise ValueError("no pull request given: pass --repo and --number, or run it from a GitHub Action")
         with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
             event = json.load(f)
-        if "pull_request" not in event:
-            raise ValueError("this workflow event has no pull request; run dibs on pull_request_target")
-        pr, repo = event["pull_request"], event["repository"]["full_name"]
-    exempt = {a.strip().upper() for a in args.exempt.split(",") if a.strip()}
-    if pr.get("author_association", "").upper() in exempt or is_bot(pr.get("user")):
-        print(f"dibs: skipped, {pr['user']['login']} is {pr.get('author_association')} here")
-        _set_output("signals", "")
-        return 0
-    signals, issues = pr_signals(gh, repo, pr, args.claim_days, args.burst, args.disclosure or None)
-    kinds = sorted({s.kind for s in signals})
-    _set_output("signals", ",".join(kinds))
-    public = [s for s in signals if s.kind not in PRIVATE_KINDS]
-    private = [s for s in signals if s.kind in PRIVATE_KINDS]
-    body = render_comment(public, pr["number"]) if public else ""
-    _write_summary(repo, pr["number"], public, private)
-    for s in private:
-        print(f"dibs: for maintainers, not posted on the pull request: {s.text.replace('`', '')}")
-    if args.dry_run:
-        print(f"dibs: {repo}#{pr['number']} refers to issues {issues or 'none'}; signals: {kinds or 'none'}")
-        if body:
-            print("\n" + body)
-        return 0
-    try:
-        if args.comment:
-            _sync_comment(gh, repo, pr["number"], body)
-        if args.labels:
-            _sync_labels(gh, repo, pr["number"], sorted({s.kind for s in public}),
-                         [l["name"] for l in pr.get("labels", [])])
-    except GitHubError as err:
-        # Usually a read-only token: the `pull_request` event gives one for pull requests from forks.
-        print(f"::warning title=dibs could not write to the pull request::{err}. Run dibs on "
-              "pull_request_target with issues and pull-requests write permission (see the README).")
-        if body:
-            print("\n" + body)
-    fail = {k.strip() for k in args.fail_on.split(",") if k.strip()}
-    if fail & set(kinds):
-        print(f"dibs: failing on {', '.join(sorted(fail & set(kinds)))}")
+        if "pull_request" in event:
+            repo, prs = event["repository"]["full_name"], [event["pull_request"]]
+        elif os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"):
+            repo = os.environ["GITHUB_REPOSITORY"]
+        else:
+            raise ValueError("this workflow event has no pull request; run dibs on a schedule (see the README)")
+    several = prs is None
+    if several:
+        prs = recent_prs(gh, repo, args.hours)
+    kinds: set[str] = set()
+    for pr in prs:
+        try:
+            kinds |= check_pr(gh, repo, pr, args, several)
+        except GitHubError as err:
+            if not several:
+                raise
+            print(f"::warning title=dibs could not check #{pr['number']}::{err}")
+    _set_output("signals", ",".join(sorted(kinds)))
+    if several:
+        done = f"checked {len(prs)} open pull request(s) updated in the last {args.hours:g} hours"
+        print(f"dibs: {repo}: {done}")
+        _add_summary([f"dibs {done}."])
+        return 0  # fail-on is about one pull request's own check
+    fail = kinds & {k.strip() for k in args.fail_on.split(",")}
+    if fail and not args.dry_run:
+        print(f"dibs: failing on {', '.join(sorted(fail))}")
         return 1
-    print(f"dibs: {repo}#{pr['number']}: {', '.join(kinds) or 'no overlap found'}")
     return 0
 
 
-def _sync_comment(gh: GitHub, repo: str, number: int, body: str) -> None:
+def check_pr(gh: GitHub, repo: str, pr: dict, args, several: bool) -> set[str]:
+    """Report the overlap found for one pull request on it, and return the kinds found."""
+    number = pr["number"]
+    exempt = {a.strip().upper() for a in args.exempt.split(",") if a.strip()}
+    if pr.get("author_association", "").upper() in exempt or is_bot(pr.get("user")):
+        print(f"dibs: {repo}#{number}: skipped, {(pr.get('user') or {}).get('login')} is {pr.get('author_association')} here")
+        return set()
+    signals, issues = pr_signals(gh, repo, pr, args.claim_days, args.burst, args.disclosure or None)
+    kinds = sorted({s.kind for s in signals})
+    public = [s for s in signals if s.kind not in PRIVATE_KINDS]
+    private = [s for s in signals if s.kind in PRIVATE_KINDS]
+    body = render_comment(public, number) if public else ""
+    if signals or not several:
+        _write_summary(repo, number, public, private)
+    for s in private:
+        print(f"dibs: for maintainers, not posted on the pull request: {s.text.replace('`', '')}")
+    if args.dry_run:
+        print(f"dibs: {repo}#{number} refers to issues {issues or 'none'}; signals: {kinds or 'none'}")
+        if body:
+            print("\n" + body)
+        return set(kinds)
+    try:
+        # A comment that already says this means nothing new was found, so a label a maintainer took off stays off.
+        news = not args.comment or _sync_comment(gh, repo, number, body)
+        if args.labels and news:
+            _sync_labels(gh, repo, number, sorted({s.kind for s in public}), [l["name"] for l in pr.get("labels", [])])
+    except GitHubError as err:
+        # Usually a read-only token: the `pull_request` event gives one for pull requests from forks.
+        print(f"::warning title=dibs could not write to the pull request::{err}. Run dibs on a schedule, "
+              "with issues and pull-requests write permission (see the README).")
+        if body:
+            print("\n" + body)
+    print(f"dibs: {repo}#{number}: {', '.join(kinds) or 'no overlap found'}")
+    return set(kinds)
+
+
+def _sync_comment(gh: GitHub, repo: str, number: int, body: str) -> bool:
+    """Post, update or retire dibs' one comment. False when there is nothing to change."""
     mine = [c for c in gh.paged(f"/repos/{repo}/issues/{number}/comments", limit=300)
             if MARKER in (c.get("body") or "") and is_bot(c.get("user"))]
-    if mine and body:
-        gh.request("PATCH", f"/repos/{repo}/issues/comments/{mine[0]['id']}", {"body": body})
-    elif mine:
-        gh.request("PATCH", f"/repos/{repo}/issues/comments/{mine[0]['id']}",
-                   {"body": MARKER + "\nThe overlap dibs found earlier is gone. Thanks!"})
-    elif body:
-        gh.request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+    if not mine:
+        if body:
+            gh.request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+        return bool(body)
+    body = body or MARKER + "\nThe overlap dibs found earlier is gone. Thanks!"
+    if mine[0]["body"].replace("\r\n", "\n").strip() == body.strip():
+        return False
+    gh.request("PATCH", f"/repos/{repo}/issues/comments/{mine[0]['id']}", {"body": body})
+    return True
 
 
 def _sync_labels(gh: GitHub, repo: str, number: int, kinds: list[str], current: list[str]) -> None:
@@ -705,9 +755,6 @@ def _sync_labels(gh: GitHub, repo: str, number: int, kinds: list[str], current: 
 
 def _write_summary(repo: str, number: int, public: list[Signal], private: list[Signal]) -> None:
     """The job summary on the workflow run's page, which maintainers read and the PR does not show."""
-    path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if not path:
-        return
     lines = [f"### dibs: {repo}#{number}", ""]
     titles = {"duplicate": "Earlier pull request", "claimed": "Claimed issue", "assigned": "Assigned issue",
               "already-fixed": "Already fixed", "disclosure": "AI-use disclosure", "burst": "Pull requests in many repositories"}
@@ -717,8 +764,14 @@ def _write_summary(repo: str, number: int, public: list[Signal], private: list[S
         lines.append(f"- **{titles.get(s.kind, s.kind)}** (not posted on the pull request): {s.text}")
     if not public and not private:
         lines.append("No overlap with earlier work found.")
-    with open(path, "a", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+    _add_summary(lines)
+
+
+def _add_summary(lines: list[str]) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
 
 
 def _set_output(name: str, value: str) -> None:
@@ -745,6 +798,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("pr", help="for maintainers: does this pull request overlap earlier work?")
     p.add_argument("--repo", help="owner/repo, with --number, to check any pull request by hand")
     p.add_argument("--number", type=int)
+    p.add_argument("--hours", type=float, default=float(os.environ.get("INPUT_HOURS") or 3),
+                   help="with --repo alone, or on a schedule: check the open pull requests updated in this many hours (default 3)")
     p.add_argument("--token", default=os.environ.get("INPUT_TOKEN"))
     p.add_argument("--claim-days", type=float, default=float(os.environ.get("INPUT_CLAIM_DAYS") or 21))
     p.add_argument("--burst", type=int, default=int(os.environ.get("INPUT_BURST_THRESHOLD") or 0),

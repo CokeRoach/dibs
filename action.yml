@@ -15,6 +15,9 @@ inputs:
   labels:
     description: 'Add a "dibs: <kind>" label for each kind of overlap found, and remove it when the overlap is gone.'
     default: "true"
+  hours:
+    description: On a schedule, check the open pull requests updated in the last this many hours.
+    default: "3"
   claim-days:
     description: How many days an "I'd like to work on this" comment counts as a claim.
     default: "21"
@@ -28,7 +31,7 @@ inputs:
     description: Authors with these associations are never checked.
     default: OWNER,MEMBER,COLLABORATOR
   fail-on:
-    description: Kinds that fail the check, comma-separated (duplicate, claimed, assigned, already-fixed, disclosure, burst). Empty never fails.
+    description: Kinds that fail the check, comma-separated (duplicate, claimed, assigned, already-fixed, disclosure, burst). Empty never fails, and neither does a scheduled run.
     default: ""
 
 outputs:
@@ -47,6 +50,7 @@ runs:
         INPUT_TOKEN: ${{ inputs.token }}
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_LABELS: ${{ inputs.labels }}
+        INPUT_HOURS: ${{ inputs.hours }}
         INPUT_CLAIM_DAYS: ${{ inputs.claim-days }}
         INPUT_BURST_THRESHOLD: ${{ inputs.burst-threshold }}
         INPUT_REQUIRE_DISCLOSURE: ${{ inputs.require-disclosure }}
