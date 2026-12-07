@@ -92,6 +92,17 @@ def test_stop_also_lists_what_would_ask_and_doubts_stale_welcome_labels():
     "Hi, I'd like to work on this one — I'll add the warnings",
     "Can I work on this?", "/assign", "Please assign me", "I'll open a PR tonight",
     "I'm working on it", "I'm happy to take this on", "Could I tackle this issue?",
+    "I’d like to work on this",  # a curly apostrophe, as phones type it
+    "I can take this one", "I'd like to pick this one up", "I'll take item 3", "I'd like to claim the remaining part",
+    "I am interested in contributing to this issue", "I am willing to work on this issue",
+    "I'd like to give this a try", "Mind if I take a stab at this?", "I'll take care of it",
+    "I'm on Windows and would like to take this", "I'd like to work on improving the tests for this issue",
+    "Could you please assign this issue to me?", "Can I please be assigned to this?", "I've assigned myself",
+    "Claiming this", "Taking this one", "Taking a batch of 5 files", "Working on it!", "On it", "I'm picking this up",
+    "I've started working on this", "I have a fix ready", "PR coming soon", "Should I start working on this?",
+    "I would like to contribute for this issue", "I can deal with it", "Claiming the Spanish strings", "Picked up.",
+    "Happy to open a small PR for this", "Thanks! Will submit a PR",
+    "/take", "/claim", "/attempt #12", "take", "@rustbot claim", "Dibs!",
 ])
 def test_claims(text):
     assert dibs.CLAIM.search(dibs.strip_noise(text))
@@ -104,6 +115,13 @@ def test_claims(text):
     "> I'd like to take this\nSure, go ahead!",
     "Opened a pull request for this: https://github.com/x/y/pull/1",
     "Run `I'd like to take this` as a test string",
+    "Thanks for picking this up!", "Hopefully someone can pick this up", "Are you still working on this?",
+    "I'd love to see someone fix this", "Can I ask who is working on this?", "I'll wait until you fix it",
+    "I'll let you work on this", "I'm not planning to work on this one", "I can't work on this",
+    "I'll take a look at this", "I'd be happy to take a PR for this", "I'd be happy to review a PR",
+    "I could fix it by downgrading to 1.2", "I'm working on a project that hits this bug",
+    "Fixing this would break older clients", "Taking this into account, let's wait",
+    "/assign @octocat", "Comment /take to have it assigned to you",
 ])
 def test_not_claims(text):
     assert not dibs.CLAIM.search(dibs.strip_noise(text))
@@ -112,7 +130,9 @@ def test_not_claims(text):
 @pytest.mark.parametrize("text, released", [
     ("Sorry, I can't continue on this, feel free to take it", True),
     ("I won't be able to finish this", True),
+    ("I'm releasing this claim", True), ("/unassign", True), ("I'll leave this for someone else", True),
     ("This won't fix the root cause", False),
+    ("Is this in the next release? Claim it if you like", False),
 ])
 def test_release(text, released):
     assert bool(dibs.RELEASE.search(text)) == released
