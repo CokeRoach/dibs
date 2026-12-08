@@ -1,5 +1,6 @@
 {
   "name": "dibs",
+  "version": "1.2.0",
   "description": "Before contributing to someone else's open-source project, check whether anyone is already on the issue and what the project's rules say about AI, then contribute the way its maintainers ask.",
   "author": {
     "name": "CokeRoach",
