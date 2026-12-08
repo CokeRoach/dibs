@@ -552,3 +552,8 @@ def test_dry_run_posts_nothing(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(dibs, "GitHub", lambda token=None: gh)
     assert dibs.main(["pr", "--repo", REPO, "--number", "20", "--dry-run"]) == 0
     assert gh.sent == [] and "Earlier pull request" in capsys.readouterr().out
+
+
+def test_the_plugin_has_the_same_version_as_the_script():
+    plugin = SCRIPT.parents[3] / ".claude-plugin" / "plugin.json"
+    assert json.loads(plugin.read_text(encoding="utf-8"))["version"] == dibs.__version__
